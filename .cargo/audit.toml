@@ -1,0 +1,19 @@
+# Settings for `cargo audit`. Every ignored advisory needs a reason and a removal condition.
+[advisories]
+ignore = [
+    # curve25519-dalek 4.1.3 can compute wrong results in its AVX-512 code. That code is
+    # compiled only with a nightly compiler, and this crate is built with stable Rust.
+    # Remove this entry when we move to curve25519-dalek 5.1 or later.
+    "RUSTSEC-2026-0620",
+    # zip 7.2.0 comes only with examples/gpt2-pipeline, through candle-core 0.9, which uses
+    # it for .npz and .pth files. The example reads only safetensors files.
+    # Remove these entries when the example moves to candle 0.11 or later.
+    "RUSTSEC-2026-0367",
+    "RUSTSEC-2026-0368",
+    "RUSTSEC-2026-0369",
+    "RUSTSEC-2026-0429",
+    "RUSTSEC-2026-0545",
+    "RUSTSEC-2026-0546",
+    "RUSTSEC-2026-0547",
+    "RUSTSEC-2026-0548",
+]
