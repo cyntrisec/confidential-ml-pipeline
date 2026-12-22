@@ -177,8 +177,8 @@ mod tests {
         let m = 5u32;
         let s = InferenceSchedule::generate(p, m).unwrap();
 
-        for stage_idx in 0..p {
-            let schedule = &s.stage_schedules[stage_idx];
+        assert_eq!(s.stage_schedules.len(), p);
+        for (stage_idx, schedule) in s.stage_schedules.iter().enumerate() {
             let mut forward_batches: Vec<u32> = Vec::new();
             for step in &schedule.ops {
                 for op in step {
