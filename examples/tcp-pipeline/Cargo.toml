@@ -13,7 +13,7 @@ path = "src/pipeline_orch.rs"
 
 [dependencies]
 confidential-ml-pipeline = { path = "../..", features = ["mock", "tcp"] }
-confidential-ml-transport = { version = "0.6.2", features = ["mock", "tcp"] }
+confidential-ml-transport = { version = "0.7.0", features = ["mock", "tcp"] }
 async-trait = "0.1"
 bytes = "1.5"
 clap = { version = "4", features = ["derive"] }

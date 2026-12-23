@@ -330,7 +330,7 @@ checksum = "1c133bc6a41be0d194c306b5506d15e6feeea7b1d6604bd3f8310dfb2ca96486"
 
 [[package]]
 name = "confidential-ml-pipeline"
-version = "0.5.2"
+version = "0.6.0"
 dependencies = [
  "async-trait",
  "bytes",
@@ -350,9 +350,9 @@ dependencies = [
 
 [[package]]
 name = "confidential-ml-transport"
-version = "0.6.2"
+version = "0.7.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "376bfce7813564dce83be3a089d1895435b3e59cd1027622982f90137fad1b74"
+checksum = "233fd040add60af777c34be404a2321ff3ee8ca4524d3e873cab08f85750bf53"
 dependencies = [
  "async-trait",
  "aws-nitro-enclaves-nsm-api",
