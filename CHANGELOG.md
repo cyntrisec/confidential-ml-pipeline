@@ -7,6 +7,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.6.0] - 2026-12-27
+
+**Upgrade every part of a pipeline together.** The handshake version of `confidential-ml-transport` changed, so an orchestrator or a stage built with 0.5.2 or earlier and one built with 0.6.0 cannot open a session with each other.
+
+**Build a new pipeline after a request that did not end cleanly.** After an `infer()` that returned an error or was dropped, the orchestrator now answers `infer()` and `health_check()` with `PipelineError::Tainted`. Code that went on with the same pipeline after an error has to build a new one. The exception is a timeout whose clean-up completes; see the first entry below.
+
+### Security
+
+- **A request could be answered with the data of an earlier request.** The data channels carry no request number, and a request that left something behind on them was followed by a request that took it for its own. That happened when a stage failed on one of several micro-batches (the input of the later ones stayed unread), when the caller dropped the future of `infer()` (its output arrived later), and when the clean-up after a timeout ended before a delayed output had arrived or after a stage had reported an error. The caller then got a result that was computed from the earlier request, or that belonged to it, as a success. All earlier versions are affected, for callers that use a pipeline again after an `infer()` that failed, timed out or was dropped. `Orchestrator::infer` now marks the pipeline tainted when it puts a request on the wire, and takes the mark away only after an answer, or after a timeout whose clean-up saw every stage finish the request and read exactly the outputs that were still owed. In every other case further calls return `PipelineError::Tainted`, also after a failed request with a single micro-batch. Found in our own review.
+- Raised the minimum `confidential-ml-transport` requirement to `0.7.0`. Its `SecureChannel` now detects encrypted messages that were removed on the way; earlier versions did not, so a tensor or an end marker removed between two parts of a pipeline could give a stage or the caller an incomplete or a merged input without an error from this library. The receiver notices a removal when the next message or the end of the connection arrives; if the last message is withheld and the connection stays open, it only sees silence, so keep the timeouts. Reported by Lei Peng, National University of Singapore (NUS) ([90ICEDA](https://github.com/90ICEDA)). Everything else that changed there is in the [transport's changelog](https://github.com/cyntrisec/confidential-ml-transport/blob/v0.7.0/CHANGELOG.md).
+- Updated the `serde_json` entry of all four lockfiles to a patched release. The advisories that do not affect this crate are recorded with their reasons in `.cargo/audit.toml`.
+
+### Changed
+
+- The three example crates use `confidential-ml-transport` 0.7.0.
+- `SECURITY.md` is shorter and says how to report a vulnerability.
+
 ## [0.5.2] - 2026-09-19
 
 ### Security
@@ -157,6 +174,7 @@ Initial release.
 - Pluggable `StageExecutor` trait for user-defined forward passes.
 - Mock, TCP, VSock, and Nitro attestation feature flags (forwarded to `confidential-ml-transport`).
 
+[0.6.0]: https://github.com/cyntrisec/confidential-ml-pipeline/compare/v0.5.2...v0.6.0
 [0.5.2]: https://github.com/cyntrisec/confidential-ml-pipeline/compare/v0.5.1...v0.5.2
 [0.5.1]: https://github.com/cyntrisec/confidential-ml-pipeline/compare/v0.5.0...v0.5.1
 [0.5.0]: https://github.com/cyntrisec/confidential-ml-pipeline/compare/v0.4.0...v0.5.0

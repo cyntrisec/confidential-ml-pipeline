@@ -78,7 +78,7 @@ pub enum PipelineError {
     Io(#[from] std::io::Error),
     #[error("timeout: {0}")]
     Timeout(String),
-    #[error("pipeline tainted after unrecoverable timeout; re-initialize to continue")]
+    #[error("pipeline tainted: an earlier request did not end cleanly; build a new pipeline to continue")]
     Tainted,
     #[error("protocol error: {0}")]
     Protocol(String),
