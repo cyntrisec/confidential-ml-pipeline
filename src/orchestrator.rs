@@ -155,6 +155,10 @@ pub struct Orchestrator<T> {
     data_in: Option<SecureChannel<T>>,
     data_out: Option<SecureChannel<T>>,
     tainted: bool,
+    /// Outputs (one per micro-batch) of the request in flight that have not
+    /// been read from `data_out` yet. The clean-up after a timeout must read
+    /// exactly this many.
+    outputs_owed: u32,
     state: OrchestratorState,
 }
 
@@ -170,6 +174,7 @@ impl<T: AsyncRead + AsyncWrite + Unpin + Send> Orchestrator<T> {
             data_in: None,
             data_out: None,
             tainted: false,
+            outputs_owed: 0,
             state: OrchestratorState::Created,
         })
     }
@@ -184,7 +189,8 @@ impl<T: AsyncRead + AsyncWrite + Unpin + Send> Orchestrator<T> {
         self.config.health_check_timeout = timeout;
     }
 
-    /// Returns true if the pipeline is tainted and cannot process further requests.
+    /// Returns true if the pipeline is tainted and cannot process further requests:
+    /// an earlier request did not end cleanly (see [`infer`](Self::infer)).
     pub fn is_tainted(&self) -> bool {
         self.tainted
     }
@@ -505,9 +511,15 @@ impl<T: AsyncRead + AsyncWrite + Unpin + Send> Orchestrator<T> {
     /// unblocks the output receiver. The orchestrator then reads the actual error
     /// from the control channel.
     ///
-    /// On timeout, attempts to drain stale protocol state from channels. If drain
-    /// fails (stages stuck), the pipeline is marked tainted and further calls
-    /// return `PipelineError::Tainted`.
+    /// The data channels carry no request number, so the pipeline can be used
+    /// again only when a request has left nothing behind on them. That is the
+    /// case after a call that returned `Ok`, and after a timeout whose clean-up
+    /// saw every stage finish the request and read every output that was
+    /// still owed. In every other case the pipeline is marked tainted and
+    /// further calls return `PipelineError::Tainted`: when a stage reported an
+    /// error, when a channel failed, when the clean-up after a timeout could
+    /// not finish, and when the future returned by this function was dropped
+    /// before it completed. Build a new pipeline then.
     ///
     /// Subject to `OrchestratorConfig::infer_timeout`.
     pub async fn infer(
@@ -578,6 +590,14 @@ impl<T: AsyncRead + AsyncWrite + Unpin + Send> Orchestrator<T> {
             .as_mut()
             .ok_or_else(|| PipelineError::Protocol("data channels not established".into()))?;
 
+        // From here on the request has parts on the wire. The data channels
+        // carry no request number, so until every part is known to be consumed
+        // the pipeline must not carry another request. The mark is taken away
+        // only where that is known; it stays when this call fails and when its
+        // future is dropped.
+        self.tainted = true;
+        self.outputs_owed = num_micro_batches;
+
         // Send StartRequest to all stages.
         for stage in &mut self.stages {
             let msg = OrchestratorMsg::StartRequest {
@@ -625,7 +645,8 @@ impl<T: AsyncRead + AsyncWrite + Unpin + Send> Orchestrator<T> {
         // Receive output tensors from last stage.
         // If a stage failed, it sends an ERR sentinel on its data_out, which
         // propagates through relays and surfaces here as a StageFailed error.
-        let output_result = receive_all_outputs(data_out, num_micro_batches).await;
+        let output_result =
+            receive_all_outputs(data_out, num_micro_batches, &mut self.outputs_owed).await;
 
         match output_result {
             Ok(outputs) => {
@@ -658,6 +679,9 @@ impl<T: AsyncRead + AsyncWrite + Unpin + Send> Orchestrator<T> {
                     }
                 }
 
+                // Every output has been read and every stage has reported the
+                // request done: nothing of it is left on any channel.
+                self.tainted = false;
                 info!(request_id, "orchestrator: inference complete");
                 Ok(InferenceResult { outputs })
             }
@@ -705,10 +729,17 @@ impl<T: AsyncRead + AsyncWrite + Unpin + Send> Orchestrator<T> {
 
     /// Drain stale protocol state after an inference timeout.
     ///
-    /// Step 1: Wait for each stage to send RequestDone/RequestError on control.
-    ///         If any stage doesn't respond within `stage_drain_timeout`, mark tainted.
-    /// Step 2: Drain remaining data_out messages until quiet.
-    ///         If data_out still has pending frames after `data_drain_timeout`, mark tainted.
+    /// The pipeline is tainted when this is called and stays so unless both
+    /// steps succeed.
+    ///
+    /// Step 1: Wait for each stage to send RequestDone on control. A stage that
+    ///         reports RequestError, or does not respond within
+    ///         `stage_drain_timeout`, leaves the pipeline tainted: such a stage
+    ///         may not have read all of its input.
+    /// Step 2: Read the outputs that the request still owed from data_out, then
+    ///         wait for the channel to be quiet. Fewer or more outputs than
+    ///         owed, any other message, or frames still pending after
+    ///         `data_drain_timeout` leave the pipeline tainted.
     async fn drain_timed_out_infer(&mut self, request_id: u64) {
         let stage_drain_timeout = self.config.stage_drain_timeout;
         let data_drain_timeout = self.config.data_drain_timeout;
@@ -729,8 +760,18 @@ impl<T: AsyncRead + AsyncWrite + Unpin + Send> Orchestrator<T> {
             .await;
 
             match result {
-                Ok(Ok(())) => {
+                Ok(Ok(RequestEnd::Done)) => {
                     debug!(stage = stage_idx, "drain: stage finished");
+                }
+                Ok(Ok(RequestEnd::Failed)) => {
+                    // A stage that gave up on the request may have left part of
+                    // its input unread, and nothing here can take it away.
+                    warn!(
+                        stage = stage_idx,
+                        "drain: stage reported an error, tainting pipeline"
+                    );
+                    self.tainted = true;
+                    return;
                 }
                 Ok(Err(e)) => {
                     warn!(stage = stage_idx, error = %e, "drain: stage control error, tainting");
@@ -746,22 +787,41 @@ impl<T: AsyncRead + AsyncWrite + Unpin + Send> Orchestrator<T> {
         }
 
         // Step 2: Drain data_out.
-        // Returns true if drain completed cleanly, false on recv error.
+        // Every stage has reported the request done, so the last stage has sent
+        // all of its outputs, and exactly `outputs_owed` of them have not been
+        // read. A quiet channel alone does not show that they have arrived:
+        // whoever carries the data can hold it back for longer than the quiet
+        // period. Returns true only if exactly the owed outputs were read and
+        // nothing else was on the channel.
         if let Some(data_out) = self.data_out.as_mut() {
+            let owed = self.outputs_owed;
             let drain_result = tokio::time::timeout(data_drain_timeout, async {
+                let mut seen: u32 = 0;
                 loop {
                     match tokio::time::timeout(data_quiet_period, data_out.recv()).await {
-                        Ok(Ok(msg)) => {
-                            debug!(?msg, "drain: discarding stale data_out message");
+                        Ok(Ok(Message::Tensor(_))) => {
+                            debug!("drain: discarding stale tensor");
+                        }
+                        Ok(Ok(Message::Data(data))) if data.as_ref() == b"END" => {
+                            seen = seen.saturating_add(1);
+                        }
+                        Ok(Ok(_)) => {
+                            warn!("drain: unexpected message on data_out");
+                            return false;
                         }
                         Ok(Err(e)) => {
                             warn!(error = %e, "drain: data_out recv error");
                             return false;
                         }
                         Err(_) => {
-                            // Quiet period elapsed — data_out is drained.
-                            debug!("drain: data_out quiet, drain complete");
-                            return true;
+                            // Quiet period elapsed.
+                            if seen != owed {
+                                warn!(
+                                    seen,
+                                    owed, "drain: data_out is quiet but the outputs do not add up"
+                                );
+                            }
+                            return seen == owed;
                         }
                     }
                 }
@@ -771,7 +831,7 @@ impl<T: AsyncRead + AsyncWrite + Unpin + Send> Orchestrator<T> {
             match drain_result {
                 Ok(true) => {} // Drained cleanly.
                 Ok(false) => {
-                    warn!("drain: data_out transport error, tainting pipeline");
+                    warn!("drain: data_out not clean, tainting pipeline");
                     self.tainted = true;
                     return;
                 }
@@ -786,6 +846,10 @@ impl<T: AsyncRead + AsyncWrite + Unpin + Send> Orchestrator<T> {
             }
         }
 
+        // Every stage finished the request and every output it produced has
+        // been read: nothing of it is left on any channel.
+        self.outputs_owed = 0;
+        self.tainted = false;
         info!(request_id, "drain: completed successfully");
     }
 
@@ -938,14 +1002,20 @@ impl<T: AsyncRead + AsyncWrite + Unpin + Send> Orchestrator<T> {
 }
 
 /// Receive all output tensors (all micro-batches) from the data_out channel.
+///
+/// `owed` is counted down as each output is complete, so that it is right even
+/// when this future is dropped half-way: an output of which only a part was
+/// read still counts as owed.
 async fn receive_all_outputs<T: AsyncRead + AsyncWrite + Unpin + Send>(
     data_out: &mut SecureChannel<T>,
     num_micro_batches: u32,
+    owed: &mut u32,
 ) -> crate::error::Result<Vec<Vec<OwnedTensor>>> {
     let mut outputs = Vec::with_capacity(num_micro_batches as usize);
     for mb in 0..num_micro_batches {
         debug!(micro_batch = mb, "orchestrator: receiving output");
         let tensors = recv_output_tensors(data_out).await?;
+        *owed = owed.saturating_sub(1);
         outputs.push(tensors);
     }
     Ok(outputs)
@@ -1006,21 +1076,31 @@ async fn recv_stage_msg_tolerant<T: AsyncRead + AsyncWrite + Unpin + Send>(
     }
 }
 
+/// How a stage ended a request, as its control channel tells it.
+enum RequestEnd {
+    /// The stage ran every step of the request: it read all of its input and
+    /// sent all of its output.
+    Done,
+    /// The stage gave up on the request. Part of its input may be unread.
+    Failed,
+}
+
 /// Read from a control channel until we see RequestDone or RequestError for the
-/// given request_id (or any request). Skips stale Pongs and messages for other requests.
+/// given request_id, and say which of the two it was. Skips stale Pongs and
+/// messages for other requests.
 async fn drain_control_until_request_complete<T: AsyncRead + AsyncWrite + Unpin + Send>(
     channel: &mut SecureChannel<T>,
     expected_request_id: u64,
     max_bytes: usize,
-) -> crate::error::Result<()> {
+) -> crate::error::Result<RequestEnd> {
     loop {
         let msg = recv_stage_msg(channel, max_bytes).await?;
         match msg {
             StageMsg::RequestDone { request_id } if request_id == expected_request_id => {
-                return Ok(());
+                return Ok(RequestEnd::Done);
             }
             StageMsg::RequestError { request_id, .. } if request_id == expected_request_id => {
-                return Ok(());
+                return Ok(RequestEnd::Failed);
             }
             StageMsg::Pong { .. }
             | StageMsg::RequestDone { .. }

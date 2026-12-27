@@ -25,6 +25,7 @@ Multi-enclave pipeline orchestration for confidential ML inference.
 - **Pluggable attestation** -- trait-based attestation; mock is for local development only, while production backends are forwarded from `confidential-ml-transport` (Nitro, SEV-SNP, Azure SEV-SNP, TDX)
 - **Relay mesh** -- transparent bidirectional byte relay for inter-stage data channels through the host
 - **Error propagation** -- stage failures send error sentinels on data channels to unblock the pipeline, with detailed error reporting on control channels
+- **No reuse after a request that did not end cleanly** -- the data channels carry no request number, so after an `infer` call that failed, was dropped before it returned, or timed out without a complete clean-up, the orchestrator answers further calls with `PipelineError::Tainted`; build a new pipeline then
 
 ## Architecture
 
@@ -143,8 +144,8 @@ Test counts depend on features:
 | Command | Tests | Notes |
 |---------|-------|-------|
 | `cargo test` | 52 | Default features (tcp only) |
-| `cargo test --features mock` | 95 | Full suite including mock integration, stress, and timeout tests |
-| `cargo test --no-default-features --features "tcp,mock"` | 95 | CI-style TCP + mock suite without implicit defaults |
+| `cargo test --features mock` | 104 | Full suite including mock integration, stress, and timeout tests |
+| `cargo test --no-default-features --features "tcp,mock"` | 104 | CI-style TCP + mock suite without implicit defaults |
 
 Note: `mock` cannot be combined with production attestation features (`tdx`, `nitro`, etc.)
 due to a compile-time guard. Some integration tests bind TCP ports and may need socket permissions.
