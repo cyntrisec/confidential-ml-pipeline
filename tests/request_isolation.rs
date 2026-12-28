@@ -165,6 +165,16 @@ fn manifest(num_stages: usize) -> ShardManifest {
 /// A pipeline of echoing stages. The returned gate holds back what the last
 /// stage sends to the orchestrator on the data channel.
 async fn pipeline(executors: Vec<Echo>) -> (Orchestrator<Held>, Arc<Gate>) {
+    let (orch, gate, _reports) = pipeline_with_report_gates(executors).await;
+    (orch, gate)
+}
+
+/// The same, and one more gate per stage: it holds back what that stage sends
+/// to the orchestrator on its control channel, such as its report that a
+/// request is done.
+async fn pipeline_with_report_gates(
+    executors: Vec<Echo>,
+) -> (Orchestrator<Held>, Arc<Gate>, Vec<Arc<Gate>>) {
     let num_stages = executors.len();
     let held = |inner: DuplexStream| Held {
         inner,
@@ -172,12 +182,15 @@ async fn pipeline(executors: Vec<Echo>) -> (Orchestrator<Held>, Arc<Gate>) {
     };
 
     let mut orch_controls = Vec::new();
+    let mut report_gates = Vec::new();
     let (orch_data_in, mut next_data_in) = tokio::io::duplex(65536);
     let mut orch_data_out = None;
 
     for (idx, executor) in executors.into_iter().enumerate() {
         let (orch_ctrl, stage_ctrl) = tokio::io::duplex(65536);
-        orch_controls.push(held(orch_ctrl));
+        let orch_ctrl = held(orch_ctrl);
+        report_gates.push(orch_ctrl.gate.clone());
+        orch_controls.push(orch_ctrl);
         let (stage_data_out, downstream) = tokio::io::duplex(65536);
         let stage_data_in = std::mem::replace(&mut next_data_in, downstream);
         tokio::spawn(async move {
@@ -212,7 +225,7 @@ async fn pipeline(executors: Vec<Echo>) -> (Orchestrator<Held>, Arc<Gate>) {
     orch.establish_data_channels(held(orch_data_in), data_out, vec![], &provider, &verifier)
         .await
         .unwrap();
-    (orch, gate)
+    (orch, gate, report_gates)
 }
 
 /// One micro-batch that carries the given word.
@@ -405,6 +418,121 @@ async fn a_timeout_whose_stages_finish_leaves_the_pipeline_usable() {
     assert_eq!(words(&second), ["D", "E"]);
 
     orch.shutdown().await.unwrap();
+}
+
+/// Two stages, and a request whose time limit passes when its output has been
+/// read and the first stage has reported it done, while the report of the
+/// second stage is still on its way. The clean-up has to wait for that report
+/// only: the first one was read already and is not sent again.
+///
+/// Time is the test's own (`start_paused`), so the order of events is fixed:
+/// time limit at 100 ms, the held-back report let go at 180 ms, and the
+/// clean-up waits up to 5 s for a stage.
+#[tokio::test(start_paused = true)]
+async fn a_timeout_between_the_reports_of_two_stages_leaves_the_pipeline_usable() {
+    let (mut orch, _gate, reports) = pipeline_with_report_gates(vec![
+        Echo::new(&[], Duration::ZERO),
+        Echo::new(&[], Duration::ZERO),
+    ])
+    .await;
+
+    reports[1].close();
+    let late = reports[1].clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(180)).await;
+        late.open();
+    });
+
+    orch.set_infer_timeout(Duration::from_millis(100));
+    let begun = tokio::time::Instant::now();
+    let first = orch.infer(vec![word("A")], 16).await;
+    assert!(
+        matches!(first, Err(PipelineError::Timeout(_))),
+        "expected Timeout, got {:?}",
+        first.as_ref().map(words)
+    );
+    assert!(
+        !orch.is_tainted(),
+        "both stages reported the request done and its output was read"
+    );
+    // The clean-up ended when the late report came (plus the quiet period on
+    // the data channel), not when its patience with a stage ran out.
+    assert!(
+        begun.elapsed() < Duration::from_secs(1),
+        "the clean-up took {:?}",
+        begun.elapsed()
+    );
+
+    orch.set_infer_timeout(Duration::from_secs(10));
+    let second = orch.infer(vec![word("B")], 16).await.unwrap();
+    assert_eq!(words(&second), ["B"]);
+
+    orch.shutdown().await.unwrap();
+}
+
+/// The same timeout, but the report of the second stage does not come while
+/// the clean-up waits. A report that was read earlier says nothing about the
+/// other stage, so the pipeline is not used again.
+#[tokio::test(start_paused = true)]
+async fn a_timeout_after_which_the_last_report_never_comes_leaves_the_pipeline_tainted() {
+    let (mut orch, _gate, reports) = pipeline_with_report_gates(vec![
+        Echo::new(&[], Duration::ZERO),
+        Echo::new(&[], Duration::ZERO),
+    ])
+    .await;
+
+    reports[1].close();
+    orch.set_infer_timeout(Duration::from_millis(100));
+    let first = orch.infer(vec![word("A")], 16).await;
+    assert!(
+        matches!(first, Err(PipelineError::Timeout(_))),
+        "expected Timeout, got {:?}",
+        first.as_ref().map(words)
+    );
+    reports[1].open();
+
+    orch.set_infer_timeout(Duration::from_secs(10));
+    assert_refuses_further_requests(&mut orch).await;
+}
+
+/// The reports of one request do not count for the next. The first request
+/// ends as in the test above with both reports read, one of them by the
+/// clean-up. The second request then loses the report of its second stage for
+/// good, and its clean-up has to notice that.
+#[tokio::test(start_paused = true)]
+async fn the_reports_of_an_earlier_request_do_not_count_for_the_next_one() {
+    let (mut orch, _gate, reports) = pipeline_with_report_gates(vec![
+        Echo::new(&[], Duration::ZERO),
+        Echo::new(&[], Duration::ZERO),
+    ])
+    .await;
+
+    reports[1].close();
+    let late = reports[1].clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(180)).await;
+        late.open();
+    });
+    orch.set_infer_timeout(Duration::from_millis(100));
+    let first = orch.infer(vec![word("A")], 16).await;
+    assert!(matches!(first, Err(PipelineError::Timeout(_))));
+    assert!(!orch.is_tainted());
+
+    // Both gates are held now: the clean-up of the second request must wait
+    // for the first stage as well, and gets neither report.
+    reports[0].close();
+    reports[1].close();
+    let second = orch.infer(vec![word("B")], 16).await;
+    assert!(
+        matches!(second, Err(PipelineError::Timeout(_))),
+        "expected Timeout, got {:?}",
+        second.as_ref().map(words)
+    );
+    reports[0].open();
+    reports[1].open();
+
+    orch.set_infer_timeout(Duration::from_secs(10));
+    assert_refuses_further_requests(&mut orch).await;
 }
 
 /// A call that is refused before anything is sent does not end the pipeline's use.

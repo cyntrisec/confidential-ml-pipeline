@@ -159,6 +159,11 @@ pub struct Orchestrator<T> {
     /// been read from `data_out` yet. The clean-up after a timeout must read
     /// exactly this many.
     outputs_owed: u32,
+    /// How many stages, counted from the first, have reported the request in
+    /// flight done, with that report read from their control channel. A stage
+    /// reports once, so the clean-up after a timeout must wait for the
+    /// remaining stages only.
+    reports_read: usize,
     state: OrchestratorState,
 }
 
@@ -175,6 +180,7 @@ impl<T: AsyncRead + AsyncWrite + Unpin + Send> Orchestrator<T> {
             data_out: None,
             tainted: false,
             outputs_owed: 0,
+            reports_read: 0,
             state: OrchestratorState::Created,
         })
     }
@@ -597,6 +603,7 @@ impl<T: AsyncRead + AsyncWrite + Unpin + Send> Orchestrator<T> {
         // future is dropped.
         self.tainted = true;
         self.outputs_owed = num_micro_batches;
+        self.reports_read = 0;
 
         // Send StartRequest to all stages.
         for stage in &mut self.stages {
@@ -659,6 +666,11 @@ impl<T: AsyncRead + AsyncWrite + Unpin + Send> Orchestrator<T> {
                             .await?;
                     match msg {
                         StageMsg::RequestDone { request_id: rid } if rid == request_id => {
+                            // Counted before the next await: if the time
+                            // limit ends this call while it waits for a later
+                            // stage, the clean-up must not wait for this
+                            // report again.
+                            self.reports_read += 1;
                             debug!(stage = stage.stage_idx, "orchestrator: stage done");
                         }
                         StageMsg::RequestError {
@@ -732,8 +744,9 @@ impl<T: AsyncRead + AsyncWrite + Unpin + Send> Orchestrator<T> {
     /// The pipeline is tainted when this is called and stays so unless both
     /// steps succeed.
     ///
-    /// Step 1: Wait for each stage to send RequestDone on control. A stage that
-    ///         reports RequestError, or does not respond within
+    /// Step 1: Wait for each stage to send RequestDone on control, except the
+    ///         stages whose RequestDone was read before the time limit passed.
+    ///         A stage that reports RequestError, or does not respond within
     ///         `stage_drain_timeout`, leaves the pipeline tainted: such a stage
     ///         may not have read all of its input.
     /// Step 2: Read the outputs that the request still owed from data_out, then
@@ -746,8 +759,9 @@ impl<T: AsyncRead + AsyncWrite + Unpin + Send> Orchestrator<T> {
         let data_quiet_period = self.config.data_quiet_period;
         let max_bytes = self.config.max_control_message_bytes;
 
-        // Step 1: Drain control channels.
-        for i in 0..self.stages.len() {
+        // Step 1: Drain control channels. `reports_read` stages have reported
+        // already and will not report again.
+        for i in self.reports_read..self.stages.len() {
             let stage_idx = self.stages[i].stage_idx;
             let result = tokio::time::timeout(
                 stage_drain_timeout,
@@ -761,6 +775,7 @@ impl<T: AsyncRead + AsyncWrite + Unpin + Send> Orchestrator<T> {
 
             match result {
                 Ok(Ok(RequestEnd::Done)) => {
+                    self.reports_read = i + 1;
                     debug!(stage = stage_idx, "drain: stage finished");
                 }
                 Ok(Ok(RequestEnd::Failed)) => {
