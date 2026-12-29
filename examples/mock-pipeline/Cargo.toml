@@ -9,7 +9,7 @@ path = "src/main.rs"
 
 [dependencies]
 confidential-ml-pipeline = { path = "../..", features = ["mock"] }
-confidential-ml-transport = { version = "0.7.0", features = ["mock"] }
+confidential-ml-transport = { version = "0.7.1", features = ["mock"] }
 async-trait = "0.1"
 bytes = "1.5"
 tokio = { version = "1.38", features = ["full"] }

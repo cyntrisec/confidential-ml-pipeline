@@ -43,7 +43,7 @@ vsock-nitro = [
 
 [dependencies]
 confidential-ml-pipeline = { path = "../..", default-features = false }
-confidential-ml-transport = { version = "0.7.0", default-features = false }
+confidential-ml-transport = { version = "0.7.1", default-features = false }
 tokio-vsock = { version = "0.7", optional = true }
 async-trait = "0.1"
 bytes = "1.5"

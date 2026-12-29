@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.6.1] - 2026-12-29
+
 ### Added
 
 - **`StageRuntime::establish_data_in` and `StageRuntime::run_data_phase_established`**, the two halves of `run_data_phase`. `run_data_phase` tries the session on the upstream transport once; if it fails, the call ends, and the control channel it was given ends with it. A stage server that takes its upstream connection from a listening port could therefore be ended by the first connection that was not the upstream stage: a health check, a probe, a scanner. Such a server can now call `establish_data_in` for each incoming connection until one completes the handshake, keeping its control channel meanwhile, and then `run_data_phase_established`. `run_data_phase` behaves as before.
@@ -14,6 +16,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Fixed
 
 - **A time limit that passes between the reports of two stages no longer leaves the pipeline tainted.** When the outputs of a request are in, `infer()` reads from each stage in turn the report that the request is done. If the time limit passed between two of these reports, the clean-up waited again for a report that had already been read. A stage reports once, so the wait ran to the end of `stage_drain_timeout` and the orchestrator answered `PipelineError::Tainted` from then on, although every stage had finished and nothing of the request was left on any channel. The clean-up now waits only for the stages that have not reported. The failure was on the safe side: a usable pipeline was refused, and no request got the data of another.
+
+### Changed
+
+- The crate and its three examples use `confidential-ml-transport` 0.7.1, which gives the memory of a large message back as soon as it is sent.
 
 ## [0.6.0] - 2026-12-27
 
@@ -182,6 +188,7 @@ Initial release.
 - Pluggable `StageExecutor` trait for user-defined forward passes.
 - Mock, TCP, VSock, and Nitro attestation feature flags (forwarded to `confidential-ml-transport`).
 
+[0.6.1]: https://github.com/cyntrisec/confidential-ml-pipeline/compare/v0.6.0...v0.6.1
 [0.6.0]: https://github.com/cyntrisec/confidential-ml-pipeline/compare/v0.5.2...v0.6.0
 [0.5.2]: https://github.com/cyntrisec/confidential-ml-pipeline/compare/v0.5.1...v0.5.2
 [0.5.1]: https://github.com/cyntrisec/confidential-ml-pipeline/compare/v0.5.0...v0.5.1

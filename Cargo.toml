@@ -1,6 +1,6 @@
 [package]
 name = "confidential-ml-pipeline"
-version = "0.6.0"
+version = "0.6.1"
 edition = "2021"
 # Core/default-feature MSRV. Development benchmarks use Criterion 0.8 and
 # therefore require a newer toolchain.
@@ -18,7 +18,7 @@ exclude = [
 ]
 
 [dependencies]
-confidential-ml-transport = { version = "0.7.0", default-features = false }
+confidential-ml-transport = { version = "0.7.1", default-features = false }
 bytes = "1.5"
 tokio = { version = "1.38", features = ["net", "io-util", "sync", "macros", "rt", "time"] }
 thiserror = "2"
