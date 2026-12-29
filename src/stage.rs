@@ -244,9 +244,18 @@ impl<E: StageExecutor> StageRuntime<E> {
     ///
     /// Must be called after [`Self::run_control_phase`] returns. The `control`
     /// channel is the one returned in [`ControlPhaseResult`].
+    ///
+    /// The session on `data_in_transport` is tried once. If it cannot be
+    /// established this returns the error, and the control channel is gone
+    /// with it. That is right when the transport is known to be the upstream
+    /// stage. A stage that takes its upstream connection from a port that is
+    /// open to a network also gets connections that are not the upstream stage
+    /// (health checks, probes, scanners). It should call
+    /// [`Self::establish_data_in`] for each incoming connection until one
+    /// succeeds, and then [`Self::run_data_phase_established`].
     pub async fn run_data_phase<CT, DI, DO>(
         &self,
-        mut control: SecureChannel<CT>,
+        control: SecureChannel<CT>,
         data_in_transport: DI,
         data_out_transport: DO,
         provider: &dyn AttestationProvider,
@@ -257,32 +266,77 @@ impl<E: StageExecutor> StageRuntime<E> {
         DI: AsyncRead + AsyncWrite + Unpin + Send,
         DO: AsyncRead + AsyncWrite + Unpin + Send,
     {
-        // Build data channel config with this stage's measurements applied.
-        let data_session_config = {
-            let mut cfg = self.config.session_config.clone();
-            if let Some(ref spec) = self.stage_spec {
-                if !spec.expected_measurements.is_empty() {
-                    cfg.expected_measurements =
-                        Some(spec.to_expected_measurements().map_err(|e| {
-                            PipelineError::Protocol(format!(
-                                "invalid measurements for stage {} data channels: {e}",
-                                self.stage_idx
-                            ))
-                        })?);
-                }
-            }
-            cfg
-        };
+        let data_in = self
+            .establish_data_in(data_in_transport, provider, verifier)
+            .await?;
+        self.run_data_phase_established(control, data_in, data_out_transport, provider, verifier)
+            .await
+    }
 
-        // Accept data_in (responder — upstream initiates or orchestrator initiates).
-        let mut data_in = SecureChannel::accept_with_attestation(
+    /// The session configuration of the data channels: the stage's own, with
+    /// the measurements of its manifest entry applied.
+    fn data_session_config(&self) -> crate::error::Result<SessionConfig> {
+        let mut cfg = self.config.session_config.clone();
+        if let Some(ref spec) = self.stage_spec {
+            if !spec.expected_measurements.is_empty() {
+                cfg.expected_measurements = Some(spec.to_expected_measurements().map_err(|e| {
+                    PipelineError::Protocol(format!(
+                        "invalid measurements for stage {} data channels: {e}",
+                        self.stage_idx
+                    ))
+                })?);
+            }
+        }
+        Ok(cfg)
+    }
+
+    /// Accept the secure session of the upstream data link on one incoming
+    /// transport (responder role; the upstream stage or the orchestrator
+    /// initiates).
+    ///
+    /// Must be called after [`Self::run_control_phase`] returns. It does not
+    /// use the control channel, so when the session cannot be established the
+    /// caller still has that channel and can try the next incoming connection.
+    /// A failed session comes back as [`PipelineError::Transport`]. Pass the
+    /// established channel to [`Self::run_data_phase_established`].
+    pub async fn establish_data_in<DI>(
+        &self,
+        data_in_transport: DI,
+        provider: &dyn AttestationProvider,
+        verifier: &dyn AttestationVerifier,
+    ) -> crate::error::Result<SecureChannel<DI>>
+    where
+        DI: AsyncRead + AsyncWrite + Unpin + Send,
+    {
+        SecureChannel::accept_with_attestation(
             data_in_transport,
             provider,
             verifier,
-            data_session_config.clone(),
+            self.data_session_config()?,
         )
         .await
-        .map_err(PipelineError::Transport)?;
+        .map_err(PipelineError::Transport)
+    }
+
+    /// Phase 2 with the upstream data link already established by
+    /// [`Self::establish_data_in`]: connect the downstream data link, report
+    /// the data channels ready and run the processing loop.
+    ///
+    /// The `control` channel is the one returned in [`ControlPhaseResult`].
+    pub async fn run_data_phase_established<CT, DI, DO>(
+        &self,
+        mut control: SecureChannel<CT>,
+        mut data_in: SecureChannel<DI>,
+        data_out_transport: DO,
+        provider: &dyn AttestationProvider,
+        verifier: &dyn AttestationVerifier,
+    ) -> crate::error::Result<()>
+    where
+        CT: AsyncRead + AsyncWrite + Unpin + Send,
+        DI: AsyncRead + AsyncWrite + Unpin + Send,
+        DO: AsyncRead + AsyncWrite + Unpin + Send,
+    {
+        let data_session_config = self.data_session_config()?;
 
         // Initiate data_out (initiator — this stage connects to downstream acceptor).
         let mut data_out = SecureChannel::connect_with_attestation(
